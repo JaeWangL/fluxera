@@ -8,6 +8,10 @@ from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 import redis.asyncio as redis
+from redis._parsers.base import BaseParser
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 import fluxera
 from fluxera.errors import DeliveryOwnershipLost, RateLimitExceeded
@@ -224,3 +228,126 @@ class RedisFencingTests(unittest.IsolatedAsyncioTestCase):
                     finish.set()
                     await worker.stop()
                 # Worker.stop closes the broker; Redis clients reconnect safely.
+
+    async def age(self, delivery, consumer):
+        # Make the pending entry look older than the lease without changing its generation.
+        await self.client.xclaim(self.stream, self.group, consumer.consumer_name, 0,
+                                 [delivery.transport_id], idle=2000, justid=True)
+        consumer.claim_cursor = "0-0"
+
+    async def test_settlement_transport_failure_lets_the_same_consumer_reclaim(self):
+        delivery = await self.delivered({"deduplication": {"id": "scan", "mode": "simple"}})
+        dedupe_key = self.broker._dedupe_key("q", "noop", "scan")
+        with patch.object(self.broker.scripts, "acknowledge_delivery",
+                          AsyncMock(side_effect=RedisTimeoutError("Timeout connecting to server"))):
+            with self.assertRaises(RedisTimeoutError):
+                await self.a.ack(delivery)
+        self.assertNotIn(delivery.transport_id, self.a.active_ids)
+        self.assertEqual(await self.client.get(dedupe_key), delivery.message_id.encode())
+        # Another consumer could always reclaim it; the one that failed to settle
+        # used to exclude it forever, so check that consumer.
+        await self.age(delivery, self.a)
+        reclaimed = await self.a._claim_stale(limit=1)
+        self.assertEqual([item.transport_id for item in reclaimed], [delivery.transport_id])
+        self.assertEqual(reclaimed[0].metadata["redis_delivery_generation"], 2)
+        with self.assertRaises(DeliveryOwnershipLost):
+            await self.a.ack(delivery)
+        await self.a.ack(reclaimed[0])
+        self.assertIsNone(await self.client.get(dedupe_key))
+        self.assertEqual(await self.client.xlen(self.stream), 0)
+
+    async def test_close_keeps_a_consumer_that_still_owns_pending_entries(self):
+        delivery = await self.delivered()
+        with patch.object(self.broker.scripts, "acknowledge_delivery",
+                          AsyncMock(side_effect=RedisConnectionError("Connection reset"))):
+            with self.assertRaises(RedisConnectionError):
+                await self.a.ack(delivery)
+        self.assertEqual(self.a.active_ids, set())
+        # A reconnect or shutdown closes the consumer with forget=True. Deleting it
+        # would drop its PEL row and lose the message.
+        await self.a.close(forget=True)
+        rows = await self.client.xpending_range(self.stream, self.group, "-", "+", 10)
+        self.assertEqual([(row["message_id"].decode(), row["consumer"].decode()) for row in rows],
+                         [(delivery.transport_id, self.a.consumer_name)])
+        new = await self.reclaim(delivery)
+        await self.b.ack(new)
+        # A consumer that owns nothing is still deleted.
+        await self.b.close(forget=True)
+        names = {row["name"].decode() for row in await self.client.xinfo_consumers(self.stream, self.group)}
+        self.assertNotIn(self.b.consumer_name, names)
+
+    async def test_failover_replies_let_the_same_consumer_reclaim(self):
+        # Parse the replies as the installed redis-py does: 5.x returns BUSY, MASTERDOWN,
+        # TRYAGAIN and CLUSTERDOWN as a plain ResponseError, 7.x as subclasses.
+        replies = [
+            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+            "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+            "READONLY You can't write against a read only replica.",
+            "OOM command not allowed when used memory > 'maxmemory'.",
+            "TRYAGAIN Multiple keys request during rehashing of slot",
+            "CLUSTERDOWN The cluster is down",
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply.split(" ", 1)[0]):
+                error = BaseParser.parse_error(reply)
+                delivery = await self.delivered()
+                with patch.object(self.broker.scripts, "acknowledge_delivery", AsyncMock(side_effect=error)):
+                    with self.assertRaises(ResponseError):
+                        await self.a.ack(delivery)
+                self.assertNotIn(delivery.transport_id, self.a.active_ids)
+                await self.age(delivery, self.a)
+                reclaimed = await self.a._claim_stale(limit=1)
+                self.assertEqual([item.transport_id for item in reclaimed], [delivery.transport_id])
+                await self.a.ack(reclaimed[0])
+
+    async def test_deterministic_settlement_error_keeps_the_acquisition_excluded(self):
+        delivery = await self.delivered()
+        with patch.object(self.broker.scripts, "acknowledge_delivery",
+                          AsyncMock(side_effect=ResponseError("ERR Error running script"))):
+            with self.assertRaises(ResponseError):
+                await self.a.ack(delivery)
+        # Redelivering would hit the same error again; stay stuck and visible instead.
+        self.assertIn(delivery.transport_id, self.a.active_ids)
+        await self.age(delivery, self.a)
+        self.assertEqual(await self.a._claim_stale(limit=1), [])
+        await self.a.ack(delivery)
+
+    async def test_worker_redelivers_a_success_whose_settlement_hit_a_redis_outage(self):
+        # Reproduces the incident: the actor succeeds, Redis is unreachable for both
+        # the ACK and the failure path's reject, and the worker keeps running.
+        runs = []
+        rerun = asyncio.Event()
+
+        async def scan():
+            runs.append(len(runs) + 1)
+            if len(runs) == 2:
+                rerun.set()
+
+        actor = fluxera.actor(broker=self.broker, actor_name="scan", queue_name="q", max_retries=0)(scan)
+        original = self.broker.scripts.acknowledge_delivery
+        outage = {"calls_left": 2}
+
+        async def flaky(**kwargs):
+            if outage["calls_left"]:
+                outage["calls_left"] -= 1
+                raise RedisTimeoutError("Timeout connecting to server")
+            return await original(**kwargs)
+
+        dedupe_key = self.broker._dedupe_key("q", "scan", "periodic-scan")
+        worker = fluxera.Worker(self.broker, concurrency=1, process_concurrency=0)
+        with patch.object(self.broker.scripts, "acknowledge_delivery", flaky):
+            await worker.start()
+            try:
+                await actor.send_with_options(deduplication={"id": "periodic-scan", "mode": "simple"})
+                await asyncio.wait_for(rerun.wait(), 10)
+                for _ in range(100):
+                    if await self.client.xlen(self.stream) == 0:
+                        break
+                    await asyncio.sleep(.05)
+                self.assertEqual(outage["calls_left"], 0)
+                self.assertEqual(runs, [1, 2])
+                self.assertEqual(await self.client.xlen(self.stream), 0)
+                self.assertIsNone(await self.client.get(dedupe_key))
+                self.assertEqual(await self.broker.get_dead_letter_records("q"), [])
+            finally:
+                await worker.stop()
