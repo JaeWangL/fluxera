@@ -160,6 +160,7 @@ class RedisLuaScripts:
             "claim_deliveries": self.client.register_script(self._load("claim_deliveries.lua")),
             "renew_deliveries": self.client.register_script(self._load("renew_deliveries.lua")),
             "check_delivery": self.client.register_script(self._load("check_delivery.lua")),
+            "delete_consumer_if_idle": self.client.register_script(self._load("delete_consumer_if_idle.lua")),
             "enqueue_or_deduplicate": self.client.register_script(self._load("enqueue_or_deduplicate.lua")),
             "promote_due": self.client.register_script(self._load("promote_due.lua")),
             "remove_dedupe_key_if_owner": self.client.register_script(self._load("remove_dedupe_key_if_owner.lua")),
@@ -279,6 +280,11 @@ class RedisLuaScripts:
     async def check_delivery(self, *, stream_key, group_name, transport_id, consumer_name, generation):
         return bool(await self._scripts["check_delivery"](
             keys=[stream_key], args=[group_name, transport_id, consumer_name, generation],
+        ))
+
+    async def delete_consumer_if_idle(self, *, stream_key, group_name, consumer_name) -> bool:
+        return bool(await self._scripts["delete_consumer_if_idle"](
+            keys=[stream_key], args=[group_name, consumer_name],
         ))
 
     async def promote_due(

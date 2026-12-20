@@ -9,7 +9,9 @@ from uuid import uuid4
 import orjson
 import redis as sync_redis
 import redis.asyncio as redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError, WatchError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from ..broker import Broker, Consumer, Delivery
 from ..dead_letters import DeadLetterRecord, coerce_dead_letter_record
@@ -35,6 +37,16 @@ DEFAULT_REDIS_LEASE_EXTENSION_BATCH_WINDOW_SECONDS = 0.001
 DEFAULT_REDIS_QUEUE_DISCOVERY_MODE = "auto"
 DEFAULT_REDIS_QUEUE_REGISTRY_MIGRATION_GRACE_SECONDS = 300.0
 DEFAULT_REDIS_RUNTIME_QUEUE_BATCH_SIZE = 100
+
+# A settlement interrupted by one of these has an unknown outcome: the Lua call
+# may or may not have committed. Deterministic errors are deliberately absent.
+_SETTLEMENT_TRANSPORT_ERRORS = (
+    RedisConnectionError,
+    RedisTimeoutError,
+    OSError,
+    asyncio.TimeoutError,
+    asyncio.CancelledError,
+)
 
 
 def _normalize_error_message(exc: ResponseError) -> str:
@@ -1500,27 +1512,34 @@ class _RedisConsumer(Consumer):
         )
         now_ms = int(time.time() * 1000)
         record = dead_letter_record
-        committed = await self.broker.scripts.acknowledge_delivery(
-            keys=[
-                self.stream_key, self.broker._message_key(message_id),
-                self.broker._message_ref_key(message_id), dedupe_key,
-                self.broker._delayed_key(self.queue_name), self.broker._queue_registry_key(),
-                self.broker._dead_letter_record_key(record.dead_letter_id) if record else "",
-                self.dead_letter_key,
-            ],
-            args=[
-                self.broker.group_name, delivery.transport_id, self.consumer_name, generation,
-                mode, message_id,
-                self.broker._encode_message(retry_message) if retry_message else b"",
-                self.broker.message_ttl_ms,
-                now_ms + max(int(delay * 1000), 1) if delay and delay > 0 else 0,
-                self.queue_name,
-                record.dead_letter_id if record else "",
-                self.broker._encode_dead_letter_record(record) if record else b"",
-                self.broker._dead_letter_record_ttl_ms(record, now_ms=now_ms) if record else 1,
-                record.dead_lettered_at_ms if record else 0,
-            ],
-        )
+        keys = [
+            self.stream_key, self.broker._message_key(message_id),
+            self.broker._message_ref_key(message_id), dedupe_key,
+            self.broker._delayed_key(self.queue_name), self.broker._queue_registry_key(),
+            self.broker._dead_letter_record_key(record.dead_letter_id) if record else "",
+            self.dead_letter_key,
+        ]
+        args = [
+            self.broker.group_name, delivery.transport_id, self.consumer_name, generation,
+            mode, message_id,
+            self.broker._encode_message(retry_message) if retry_message else b"",
+            self.broker.message_ttl_ms,
+            now_ms + max(int(delay * 1000), 1) if delay and delay > 0 else 0,
+            self.queue_name,
+            record.dead_letter_id if record else "",
+            self.broker._encode_dead_letter_record(record) if record else b"",
+            self.broker._dead_letter_record_ttl_ms(record, now_ms=now_ms) if record else 1,
+            record.dead_lettered_at_ms if record else 0,
+        ]
+        try:
+            committed = await self.broker.scripts.acknowledge_delivery(keys=keys, args=args)
+        except _SETTLEMENT_TRANSPORT_ERRORS:
+            # The entry may still be pending under this consumer. Stop excluding it
+            # from reclamation so it is redelivered after its lease, instead of
+            # staying pending (and holding its dedupe key) until this consumer
+            # goes away. The generation fence keeps this attempt from settling it.
+            self._forget_acquisition(delivery)
+            raise
         if not committed:
             self._ownership_lost(delivery)
         delivery.metadata["redis_settled"] = True
@@ -1631,10 +1650,12 @@ class _RedisConsumer(Consumer):
             return
 
         try:
-            await self.broker.client.xgroup_delconsumer(
-                self.stream_key,
-                self.broker.group_name,
-                self.consumer_name,
+            # XGROUP DELCONSUMER drops the consumer's pending entries, which then
+            # can never be reclaimed. Keep a consumer that still owns any.
+            await self.broker.scripts.delete_consumer_if_idle(
+                stream_key=self.stream_key,
+                group_name=self.broker.group_name,
+                consumer_name=self.consumer_name,
             )
         except ResponseError as exc:
             message = _normalize_error_message(exc)

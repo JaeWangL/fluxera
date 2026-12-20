@@ -189,6 +189,21 @@ both values prevents an old A→B→A acquisition from being mistaken for the ne
 one in a mixed renewal batch. `check_delivery.lua` performs a read-only guard
 before executing queued work.
 
+If the `acknowledge_delivery.lua` call itself fails with a transport error
+(connection error, timeout, or cancellation), its outcome is unknown. The
+consumer then stops excluding that acquisition locally, so `claim_deliveries.lua`
+reclaims it once its lease expires (generation + 1) and the failed attempt can no
+longer settle it. Without this, a consumer that kept running would exclude the
+entry forever, leaving it pending and holding its deduplication key until the
+consumer was replaced. Deterministic errors keep the exclusion: a redelivery
+would fail the same way.
+
+`delete_consumer_if_idle.lua` runs on `close(forget=True)`. It checks `XPENDING`
+for the consumer and runs `XGROUP DELCONSUMER` only when the consumer owns no
+entries, returning `1` when deleted and `0` otherwise (including a missing stream
+or group). `DELCONSUMER` drops the consumer's PEL rows, after which nobody can
+reclaim them, so a consumer that still owns an unsettled entry is kept.
+
 These contracts require that operators do not reset delivery counters with
 `RETRYCOUNT` or recreate consumer groups while attempts remain active. Old
 0.3.0 consumers do not obey the fence: drain and stop them before relying on
