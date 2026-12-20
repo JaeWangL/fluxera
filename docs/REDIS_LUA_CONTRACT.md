@@ -190,18 +190,21 @@ one in a mixed renewal batch. `check_delivery.lua` performs a read-only guard
 before executing queued work.
 
 If the `acknowledge_delivery.lua` call itself fails with a transport error
-(connection error, timeout, or cancellation), its outcome is unknown. The
-consumer then stops excluding that acquisition locally, so `claim_deliveries.lua`
-reclaims it once its lease expires (generation + 1) and the failed attempt can no
-longer settle it. Without this, a consumer that kept running would exclude the
-entry forever, leaving it pending and holding its deduplication key until the
-consumer was replaced. Deterministic errors keep the exclusion: a redelivery
-would fail the same way.
+(connection error, timeout, or cancellation), its outcome is unknown. A
+failover, loading or memory-pressure reply (`BUSY`, `LOADING`, `MASTERDOWN`,
+`READONLY`, `OOM`, `TRYAGAIN`, `CLUSTERDOWN`) refuses the script before its first
+write, so it did not commit. In both cases the consumer stops excluding that
+acquisition locally, so `claim_deliveries.lua` reclaims it once its lease expires
+(generation + 1) and the failed attempt can no longer settle it. Without this, a
+consumer that kept running would exclude the entry forever, leaving it pending
+and holding its deduplication key until the consumer was replaced. Other errors
+(a script bug, a wrong key type) keep the exclusion: a redelivery would fail the
+same way and rerun the actor every lease.
 
 `delete_consumer_if_idle.lua` runs on `close(forget=True)`. It checks `XPENDING`
 for the consumer and runs `XGROUP DELCONSUMER` only when the consumer owns no
-entries, returning `1` when deleted and `0` otherwise (including a missing stream
-or group). `DELCONSUMER` drops the consumer's PEL rows, after which nobody can
+entries, returning `1` when it ran `DELCONSUMER` (also when the consumer did not
+exist) and `0` when it kept the consumer or found no stream or group. `DELCONSUMER` drops the consumer's PEL rows, after which nobody can
 reclaim them, so a consumer that still owns an unsettled entry is kept.
 
 These contracts require that operators do not reset delivery counters with

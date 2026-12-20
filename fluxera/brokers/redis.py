@@ -9,6 +9,7 @@ from uuid import uuid4
 import orjson
 import redis as sync_redis
 import redis.asyncio as redis
+from redis.exceptions import ClusterDownError, OutOfMemoryError, ReadOnlyError, TryAgainError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError, WatchError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -47,6 +48,27 @@ _SETTLEMENT_TRANSPORT_ERRORS = (
     asyncio.TimeoutError,
     asyncio.CancelledError,
 )
+# Failover, loading and memory-pressure replies. Redis refuses the script before
+# its first write, so it did not commit and can succeed later. redis-py 5.x turns
+# BUSY, MASTERDOWN, TRYAGAIN and CLUSTERDOWN into a plain ResponseError, so the
+# reply code is matched as well as the class.
+_SETTLEMENT_TRANSIENT_REPLY_ERRORS = (ClusterDownError, OutOfMemoryError, ReadOnlyError, TryAgainError)
+_SETTLEMENT_TRANSIENT_REPLY_CODES = frozenset(
+    {"BUSY", "CLUSTERDOWN", "LOADING", "MASTERDOWN", "OOM", "READONLY", "TRYAGAIN"}
+)
+
+
+def _settlement_can_be_retried(exc: BaseException) -> bool:
+    """Whether a failed settlement should be left for reclamation.
+
+    Deterministic errors (a script bug, a wrong key type) are excluded: reclaiming
+    those would rerun the actor every lease without ever settling it.
+    """
+    if isinstance(exc, _SETTLEMENT_TRANSPORT_ERRORS + _SETTLEMENT_TRANSIENT_REPLY_ERRORS):
+        return True
+    if isinstance(exc, ResponseError):
+        return str(exc).split(" ", 1)[0].upper() in _SETTLEMENT_TRANSIENT_REPLY_CODES
+    return False
 
 
 def _normalize_error_message(exc: ResponseError) -> str:
@@ -1533,12 +1555,13 @@ class _RedisConsumer(Consumer):
         ]
         try:
             committed = await self.broker.scripts.acknowledge_delivery(keys=keys, args=args)
-        except _SETTLEMENT_TRANSPORT_ERRORS:
-            # The entry may still be pending under this consumer. Stop excluding it
-            # from reclamation so it is redelivered after its lease, instead of
-            # staying pending (and holding its dedupe key) until this consumer
-            # goes away. The generation fence keeps this attempt from settling it.
-            self._forget_acquisition(delivery)
+        except BaseException as exc:
+            if _settlement_can_be_retried(exc):
+                # The entry may still be pending under this consumer. Stop excluding
+                # it from reclamation so it is redelivered after its lease, instead
+                # of staying pending (and holding its dedupe key) until this consumer
+                # goes away. The generation fence keeps this attempt from settling it.
+                self._forget_acquisition(delivery)
             raise
         if not committed:
             self._ownership_lost(delivery)

@@ -346,10 +346,10 @@ Mounted endpoints become:
   finalize a newer receiver's work, even if ownership later returns to the same
   consumer. Normal renewal preserves the generation using `XCLAIM JUSTID`.
 - A terminal Redis ACK removes the stream entry and releases its payload reference atomically.
-- A Redis settlement that fails on a transport error (for example during a Redis
-  outage) is reclaimed and redelivered after its lease instead of staying pending
-  until the worker restarts. A consumer is never deleted from its group while it
-  still owns pending entries.
+- A Redis settlement that fails on a transport error or a failover reply (for
+  example during a Redis outage) is reclaimed and redelivered after its lease
+  instead of staying pending until the worker restarts. A consumer is never
+  deleted from its group while it still owns pending entries.
 - A confirmed ownership loss is recorded as `ownership_lost`; it does not invoke
   a stale attempt's completion/failure/retry callbacks. Already-running actor
   code, threads, and external requests can still finish; their business effects

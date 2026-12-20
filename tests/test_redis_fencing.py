@@ -8,6 +8,7 @@ from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 import redis.asyncio as redis
+from redis._parsers.base import BaseParser
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -274,6 +275,30 @@ class RedisFencingTests(unittest.IsolatedAsyncioTestCase):
         await self.b.close(forget=True)
         names = {row["name"].decode() for row in await self.client.xinfo_consumers(self.stream, self.group)}
         self.assertNotIn(self.b.consumer_name, names)
+
+    async def test_failover_replies_let_the_same_consumer_reclaim(self):
+        # Parse the replies as the installed redis-py does: 5.x returns BUSY, MASTERDOWN,
+        # TRYAGAIN and CLUSTERDOWN as a plain ResponseError, 7.x as subclasses.
+        replies = [
+            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+            "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+            "READONLY You can't write against a read only replica.",
+            "OOM command not allowed when used memory > 'maxmemory'.",
+            "TRYAGAIN Multiple keys request during rehashing of slot",
+            "CLUSTERDOWN The cluster is down",
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply.split(" ", 1)[0]):
+                error = BaseParser.parse_error(reply)
+                delivery = await self.delivered()
+                with patch.object(self.broker.scripts, "acknowledge_delivery", AsyncMock(side_effect=error)):
+                    with self.assertRaises(ResponseError):
+                        await self.a.ack(delivery)
+                self.assertNotIn(delivery.transport_id, self.a.active_ids)
+                await self.age(delivery, self.a)
+                reclaimed = await self.a._claim_stale(limit=1)
+                self.assertEqual([item.transport_id for item in reclaimed], [delivery.transport_id])
+                await self.a.ack(reclaimed[0])
 
     async def test_deterministic_settlement_error_keeps_the_acquisition_excluded(self):
         delivery = await self.delivered()
