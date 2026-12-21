@@ -591,8 +591,6 @@ class Worker:
             return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect revision heartbeat task completion.")
             exc = None
@@ -693,8 +691,6 @@ class Worker:
             return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect scheduler task completion for lane %r.", execution)
             exc = None
@@ -725,8 +721,6 @@ class Worker:
             return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect consumer task completion for queue %r.", queue_name)
             if not self._stopping:
@@ -777,8 +771,6 @@ class Worker:
             return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect consumer restart task for queue %r.", queue_name)
             if not self._stopping:
