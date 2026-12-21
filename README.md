@@ -14,7 +14,7 @@ It is built for workloads where a worker should keep a lot of I/O in flight with
 
 ## Status
 
-`0.3.2` is the current alpha version.
+`0.3.3` is the current alpha version.
 
 The runtime, Redis transport v2, revision management, benchmark harnesses, and release packaging are in place, but APIs may still change as the project hardens.
 
@@ -350,6 +350,12 @@ Mounted endpoints become:
   example during a Redis outage) is reclaimed and redelivered after its lease
   instead of staying pending until the worker restarts. A consumer is never
   deleted from its group while it still owns pending entries.
+- Since 0.3.3, Redis errors around a run no longer count as actor failures. If
+  the pre-run ownership check hits a transport error or a failover reply, the
+  actor runs anyway (settlement is still fenced). If the ACK of a successful run
+  fails, the worker does not retry or dead-letter the task: `on_success` still
+  fires, and an uncommitted ACK is reclaimed and the actor runs again after its
+  lease, as at-least-once delivery requires.
 - A confirmed ownership loss is recorded as `ownership_lost`; it does not invoke
   a stale attempt's completion/failure/retry callbacks. Already-running actor
   code, threads, and external requests can still finish; their business effects

@@ -1136,7 +1136,20 @@ class Worker:
 
                 record.state = "succeeded"
                 record.final_action = "ack"
-                await item.consumer.ack(item.delivery)
+                try:
+                    await item.consumer.ack(item.delivery)
+                except DeliveryOwnershipLost:
+                    raise
+                except Exception:
+                    # actor는 이미 성공했다. ack 실패를 실행 실패로 보고 재시도나 DLQ로 보내면,
+                    # 브로커가 곧 회복될 때 성공한 작업이 실패로 기록된다. 커밋되지 않았다면
+                    # 브로커가 항목을 다시 전달해 재실행된다(at-least-once).
+                    logger.warning(
+                        "Could not acknowledge successful actor %r message %r; leaving it for redelivery.",
+                        item.actor.actor_name,
+                        item.delivery.message_id,
+                        exc_info=True,
+                    )
                 await self._emit_outcome_callbacks(
                     item,
                     record,

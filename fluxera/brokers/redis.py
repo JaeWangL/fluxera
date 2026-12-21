@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Any, Optional
@@ -38,6 +39,8 @@ DEFAULT_REDIS_LEASE_EXTENSION_BATCH_WINDOW_SECONDS = 0.001
 DEFAULT_REDIS_QUEUE_DISCOVERY_MODE = "auto"
 DEFAULT_REDIS_QUEUE_REGISTRY_MIGRATION_GRACE_SECONDS = 300.0
 DEFAULT_REDIS_RUNTIME_QUEUE_BATCH_SIZE = 100
+
+logger = logging.getLogger(__name__)
 
 # A settlement interrupted by one of these has an unknown outcome: the Lua call
 # may or may not have committed. Deterministic errors are deliberately absent.
@@ -1487,11 +1490,23 @@ class _RedisConsumer(Consumer):
     async def ensure_ownership(self, delivery):
         if delivery.metadata.get("redis_ownership_lost"):
             self._ownership_lost(delivery)
-        owned = await self.broker.scripts.check_delivery(
-            stream_key=self.stream_key, group_name=self.broker.group_name,
-            transport_id=delivery.transport_id, consumer_name=self.consumer_name,
-            generation=self._generation(delivery),
-        )
+        generation = self._generation(delivery)
+        try:
+            owned = await self.broker.scripts.check_delivery(
+                stream_key=self.stream_key, group_name=self.broker.group_name,
+                transport_id=delivery.transport_id, consumer_name=self.consumer_name,
+                generation=generation,
+            )
+        except Exception as exc:
+            if not _settlement_can_be_retried(exc):
+                raise
+            # 이 확인은 오래된 시도를 일찍 걸러 내는 최적화일 뿐이다. 정산과 리스 갱신이
+            # 같은 세대 펜스를 다시 검사하므로, 일시 오류로 실행을 실패 처리하지 않는다.
+            logger.warning(
+                "Skipped the pre-run ownership check for %r after a transient Redis error: %s",
+                delivery.transport_id, exc,
+            )
+            return
         if not owned:
             self._ownership_lost(delivery)
 
