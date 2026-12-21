@@ -313,14 +313,15 @@ class RedisFencingTests(unittest.IsolatedAsyncioTestCase):
         await self.a.ack(delivery)
 
     async def test_worker_redelivers_a_success_whose_settlement_hit_a_redis_outage(self):
-        # Reproduces the incident: the actor succeeds, Redis is unreachable for both
-        # the ACK and the failure path's reject, and the worker keeps running.
+        # Reproduces the incident: the actor succeeds, Redis stays unreachable for two
+        # settlements, and the worker keeps running.
+        # 0.3.3부터 ack 오류는 실패 처리로 넘기지 않으므로, 두 번의 ack 실패마다 회수되어 세 번째 실행에서 정산된다.
         runs = []
         rerun = asyncio.Event()
 
         async def scan():
             runs.append(len(runs) + 1)
-            if len(runs) == 2:
+            if len(runs) == 3:
                 rerun.set()
 
         actor = fluxera.actor(broker=self.broker, actor_name="scan", queue_name="q", max_retries=0)(scan)
@@ -345,9 +346,81 @@ class RedisFencingTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(.05)
                 self.assertEqual(outage["calls_left"], 0)
-                self.assertEqual(runs, [1, 2])
+                self.assertEqual(runs, [1, 2, 3])
                 self.assertEqual(await self.client.xlen(self.stream), 0)
                 self.assertIsNone(await self.client.get(dedupe_key))
                 self.assertEqual(await self.broker.get_dead_letter_records("q"), [])
             finally:
                 await worker.stop()
+
+    async def test_pre_run_check_ignores_a_transient_redis_error(self):
+        # 실행 전 확인은 최적화일 뿐이고 정산이 펜스를 지킨다. 일시 오류는 실행을 막지 않는다.
+        delivery = await self.delivered()
+        for error in (RedisTimeoutError("Timeout reading from socket"),
+                      RedisConnectionError("Connection reset by peer"),
+                      BaseParser.parse_error("LOADING Redis is loading the dataset in memory")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.broker.scripts, "check_delivery", AsyncMock(side_effect=error)):
+                    await self.a.ensure_ownership(delivery)
+        # 결정적 오류와 취소는 그대로 올린다.
+        for error in (ResponseError("ERR Error running script"), asyncio.CancelledError()):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.broker.scripts, "check_delivery", AsyncMock(side_effect=error)):
+                    with self.assertRaises(type(error)):
+                        await self.a.ensure_ownership(delivery)
+        await self.a.ack(delivery)
+
+    async def run_worker_with_flaky_script(self, script_name, *, until_runs):
+        # 지정한 Lua 호출만 한 번 일시 오류를 낸 뒤 Redis가 곧바로 회복되는 상황을 만든다.
+        runs, callbacks = [], []
+        done = asyncio.Event()
+
+        async def scan():
+            runs.append(len(runs) + 1)
+            if len(runs) == until_runs:
+                done.set()
+
+        async def callback(context):
+            callbacks.append(context.event)
+
+        actor = fluxera.actor(broker=self.broker, actor_name="scan", queue_name="q", max_retries=0,
+                              on_failure=callback, on_dead_lettered=callback)(scan)
+        original = getattr(self.broker.scripts, script_name)
+        outage = {"calls_left": 1}
+
+        async def flaky(**kwargs):
+            if outage["calls_left"]:
+                outage["calls_left"] -= 1
+                raise RedisTimeoutError("Timeout reading from socket")
+            return await original(**kwargs)
+
+        dedupe_key = self.broker._dedupe_key("q", "scan", "periodic-scan")
+        worker = fluxera.Worker(self.broker, concurrency=1, process_concurrency=0)
+        with patch.object(self.broker.scripts, script_name, flaky):
+            await worker.start()
+            try:
+                await actor.send_with_options(deduplication={"id": "periodic-scan", "mode": "simple"})
+                await asyncio.wait_for(done.wait(), 10)
+                for _ in range(100):
+                    if await self.client.xlen(self.stream) == 0:
+                        break
+                    await asyncio.sleep(.05)
+                self.assertEqual(outage["calls_left"], 0)
+                self.assertEqual(await self.client.xlen(self.stream), 0)
+                self.assertIsNone(await self.client.get(dedupe_key))
+                self.assertEqual(await self.broker.get_dead_letter_records("q"), [])
+                self.assertEqual(callbacks, [])
+                return runs
+            finally:
+                await worker.stop()
+
+    async def test_worker_runs_a_task_whose_pre_run_check_hit_a_redis_blip(self):
+        # 0.3.2: 확인 중 오류 한 번으로 한 번도 실행하지 않은 max_retries=0 작업이 DLQ로 갔다.
+        runs = await self.run_worker_with_flaky_script("check_delivery", until_runs=1)
+        await asyncio.sleep(.2)
+        self.assertEqual(runs, [1])
+
+    async def test_worker_reclaims_a_success_whose_ack_hit_a_redis_blip(self):
+        # 0.3.2: ack 오류를 실행 실패로 보고 reject했고, Redis가 곧 회복되면 성공한 작업이 DLQ로 갔다.
+        runs = await self.run_worker_with_flaky_script("acknowledge_delivery", until_runs=2)
+        self.assertEqual(runs, [1, 2])

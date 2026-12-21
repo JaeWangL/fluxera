@@ -187,7 +187,9 @@ name, renews only matching entries using `XCLAIM ... JUSTID`, and returns the
 accepted pairs. `JUSTID` preserves the counter on Redis 6.2 and 7.4; returning
 both values prevents an old A→B→A acquisition from being mistaken for the new
 one in a mixed renewal batch. `check_delivery.lua` performs a read-only guard
-before executing queued work.
+before executing queued work. The guard is an optimization: since 0.3.3, when it
+fails with a transport error or a failover reply the attempt runs anyway,
+because settlement and renewal check the same fence again.
 
 If the `acknowledge_delivery.lua` call itself fails with a transport error
 (connection error, timeout, or cancellation), its outcome is unknown. A
