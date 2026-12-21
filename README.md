@@ -356,6 +356,10 @@ Mounted endpoints become:
   fails, the worker does not retry or dead-letter the task: `on_success` still
   fires, and an uncommitted ACK is reclaimed and the actor runs again after its
   lease, as at-least-once delivery requires.
+- Since 0.3.4, a worker's revision heartbeat, schedulers and stream consumers are
+  restarted (with a warning) if they are cancelled while the worker is not stopping,
+  for example by a stray timeout. Before, a cancelled heartbeat stayed dead and
+  monitors counted the still-working worker as gone.
 - A confirmed ownership loss is recorded as `ownership_lost`; it does not invoke
   a stale attempt's completion/failure/retry callbacks. Already-running actor
   code, threads, and external requests can still finish; their business effects
