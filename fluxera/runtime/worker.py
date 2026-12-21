@@ -581,10 +581,16 @@ class Worker:
         self.revision_task.add_done_callback(self._on_revision_task_done)
 
     def _on_revision_task_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            # Only stop() cancels this task, and it sets _stopping first. Any other
+            # cancel (e.g. a stray asyncio timeout handle left behind when loop.call_at
+            # failed) must not end presence reporting for the rest of the process.
+            if not self._stopping:
+                logger.warning("Revision heartbeat task was cancelled outside shutdown; restarting.")
+                self._start_revision_task()
+            return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect revision heartbeat task completion.")
             exc = None
@@ -675,10 +681,16 @@ class Worker:
         if current is task:
             self.scheduler_tasks.pop(execution, None)
 
+        if task.cancelled():
+            if not self._stopping:
+                logger.warning(
+                    "Scheduler task for lane %r was cancelled outside shutdown; restarting.",
+                    execution,
+                )
+                self._start_scheduler_task(execution)
+            return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect scheduler task completion for lane %r.", execution)
             exc = None
@@ -699,10 +711,16 @@ class Worker:
     def _on_consumer_task_done(self, queue_name: str, task: asyncio.Task[None]) -> None:
         self.ingress_tasks.discard(task)
 
+        if task.cancelled():
+            if not self._stopping:
+                logger.warning(
+                    "Consumer task for queue %r was cancelled outside shutdown; scheduling restart.",
+                    queue_name,
+                )
+                self._schedule_consumer_restart(queue_name)
+            return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect consumer task completion for queue %r.", queue_name)
             if not self._stopping:
@@ -743,10 +761,16 @@ class Worker:
         if current is task:
             self.consumer_restart_tasks.pop(queue_name, None)
 
+        if task.cancelled():
+            if not self._stopping:
+                logger.warning(
+                    "Consumer restart task for queue %r was cancelled outside shutdown; retrying.",
+                    queue_name,
+                )
+                self._schedule_consumer_restart(queue_name)
+            return
         try:
             exc = task.exception()
-        except asyncio.CancelledError:
-            return
         except BaseException:  # pragma: no cover - defensive logging path
             logger.exception("Failed to inspect consumer restart task for queue %r.", queue_name)
             if not self._stopping:
