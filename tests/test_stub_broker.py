@@ -924,6 +924,73 @@ class StubBrokerWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(worker.metrics_revision_heartbeat_failures, 1)
         self.assertNotIn(worker.worker_id, broker.worker_revisions)
 
+    async def test_revision_heartbeat_cancelled_outside_shutdown_is_restarted(self) -> None:
+        # A stray cancel (e.g. an asyncio timeout handle orphaned when loop.call_at raised)
+        # used to end presence reporting silently while the worker kept consuming.
+        broker = _FlakyRevisionStubBroker(fail_on_register_call=0)
+        broker.declare_queue("alpha")
+        worker = fluxera.Worker(
+            broker,
+            queues={"alpha"},
+            concurrency=1,
+            prefetch=1,
+            poll_timeout=0.01,
+            revision_poll_interval=0.01,
+            worker_presence_interval=0.01,
+            worker_revision="rev-heartbeat",
+        )
+        await worker.start()
+        try:
+            await wait_for_async(lambda: broker.register_calls >= 2, timeout=2.0)
+            cancelled = worker.revision_task
+            assert cancelled is not None
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+            await wait_for_async(
+                lambda: worker.revision_task is not None and worker.revision_task is not cancelled,
+                timeout=2.0,
+            )
+            calls_after_cancel = broker.register_calls
+            await wait_for_async(lambda: broker.register_calls > calls_after_cancel + 1, timeout=2.0)
+        finally:
+            await worker.stop()
+
+        self.assertIsNone(worker.revision_task)
+        self.assertNotIn(worker.worker_id, broker.worker_revisions)
+
+    async def test_consumer_task_cancelled_outside_shutdown_is_restarted(self) -> None:
+        broker = fluxera.StubBroker()
+        fluxera.set_broker(broker)
+        processed: list[int] = []
+
+        @fluxera.actor(queue_name="stray-cancel")
+        async def stray_cancel_task(value: int) -> None:
+            processed.append(value)
+
+        worker = fluxera.Worker(
+            broker,
+            concurrency=1,
+            prefetch=1,
+            poll_timeout=0.01,
+            worker_revision="rev-consumer",
+        )
+        await worker.start()
+        try:
+            await wait_for_async(lambda: len(worker.ingress_tasks) == 1, timeout=2.0)
+            (consumer_task,) = tuple(worker.ingress_tasks)
+            consumer_task.cancel()
+            await asyncio.gather(consumer_task, return_exceptions=True)
+            await wait_for_async(
+                lambda: len(worker.ingress_tasks) == 1 and consumer_task not in worker.ingress_tasks,
+                timeout=2.0,
+            )
+            await stray_cancel_task.send(7)
+            await asyncio.wait_for(broker.join(stray_cancel_task.queue_name), timeout=2.0)
+        finally:
+            await worker.stop()
+
+        self.assertEqual(processed, [7])
+
     async def test_failed_state_change_presence_write_retries_without_waiting_for_refresh(self) -> None:
         broker = _FlakyRevisionStubBroker(fail_on_register_call=2)
         broker.declare_queue("alpha")
